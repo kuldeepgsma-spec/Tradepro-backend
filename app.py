@@ -1,693 +1,413 @@
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify
 from flask_cors import CORS
 import sqlite3, hashlib, json, os, time, threading
 from datetime import datetime, timedelta
 import urllib.request
+import urllib.error
 
-app = Flask(__name__, static_folder='static')
-CORS(app, origins="*")
+app = Flask(**name**)
+CORS(app, origins=”*”)
+DB_PATH = ‘tradepro.db’
 
-DB_PATH = 'tradepro.db'
+# ── SCRIPTS ──
 
-# ════════════════════════════════════════════
-#  DATABASE SETUP
-# ════════════════════════════════════════════
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_db():
-    conn = get_db()
-    c = conn.cursor()
-
-    # Accounts table
-    c.execute('''CREATE TABLE IF NOT EXISTS accounts (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        username TEXT UNIQUE NOT NULL,
-        password TEXT NOT NULL,
-        role TEXT NOT NULL,
-        parent TEXT,
-        capital REAL DEFAULT 1000000,
-        m2m_limit REAL DEFAULT 20000,
-        brokerage REAL DEFAULT 0.05,
-        office TEXT DEFAULT '',
-        active INTEGER DEFAULT 1,
-        created_at REAL DEFAULT 0
-    )''')
-
-    # Trades table
-    c.execute('''CREATE TABLE IF NOT EXISTS trades (
-        id TEXT PRIMARY KEY,
-        account_id TEXT NOT NULL,
-        script_id TEXT NOT NULL,
-        symbol TEXT NOT NULL,
-        exch TEXT DEFAULT 'NFO',
-        type TEXT NOT NULL,
-        qty REAL NOT NULL,
-        price REAL NOT NULL,
-        value REAL NOT NULL,
-        brokerage REAL DEFAULT 0,
-        time REAL NOT NULL,
-        flagged INTEGER DEFAULT 0,
-        placed_by TEXT,
-        FOREIGN KEY (account_id) REFERENCES accounts(id)
-    )''')
-
-    # Watchlist table
-    c.execute('''CREATE TABLE IF NOT EXISTS watchlist (
-        account_id TEXT NOT NULL,
-        script_id TEXT NOT NULL,
-        PRIMARY KEY (account_id, script_id)
-    )''')
-
-    # Sessions table
-    c.execute('''CREATE TABLE IF NOT EXISTS sessions (
-        token TEXT PRIMARY KEY,
-        account_id TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        expires_at REAL NOT NULL
-    )''')
-
-    conn.commit()
-
-    # Seed default accounts if empty
-    existing = c.execute('SELECT COUNT(*) FROM accounts').fetchone()[0]
-    if existing == 0:
-        seed_accounts(c)
-        conn.commit()
-
-    conn.close()
-
-def hash_pass(p):
-    return hashlib.sha256(p.encode()).hexdigest()
-
-def seed_accounts(c):
-    accounts = [
-        ('SA', 'Super Admin', 'ADMIN', 'admin123', 'superadmin', None, 50000000, 500000, 0, 'HQ'),
-        ('M1', 'Mumbai Master', 'MASTER1', 'm123', 'master', 'SA', 5000000, 100000, 0.05, 'Mumbai'),
-        ('M2', 'Delhi Master', 'MASTER2', 'm456', 'master', 'SA', 3000000, 60000, 0.04, 'Delhi'),
-        ('SA1', 'Andheri Sub Admin', 'SUBADMIN1', 'sa123', 'subadmin', 'M1', 2000000, 30000, 0.05, 'Andheri'),
-        ('SA2', 'Bandra Sub Admin', 'SUBADMIN2', 'sa456', 'subadmin', 'M1', 1500000, 25000, 0.05, 'Bandra'),
-        ('SA3', 'CP Sub Admin', 'SUBADMIN3', 'sa789', 'subadmin', 'M2', 1000000, 20000, 0.04, 'CP Delhi'),
-        ('T1', 'Rahul Sharma', 'TRADER1', 't123', 'sub', 'SA1', 500000, 10000, 0.05, 'Andheri'),
-        ('T2', 'Priya Patel', 'TRADER2', 't456', 'sub', 'SA1', 300000, 8000, 0.05, 'Andheri'),
-        ('T3', 'Amit Singh', 'TRADER3', 't789', 'sub', 'SA2', 400000, 9000, 0.05, 'Bandra'),
-        ('T4', 'Sneha Gupta', 'TRADER4', 't000', 'sub', 'SA3', 250000, 6000, 0.04, 'CP Delhi'),
-    ]
-    for acc in accounts:
-        c.execute('''INSERT OR IGNORE INTO accounts 
-            (id, name, username, password, role, parent, capital, m2m_limit, brokerage, office, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-            (acc[0], acc[1], acc[2], hash_pass(acc[3]), acc[4], acc[5],
-             acc[6], acc[7], acc[8], acc[9], time.time()))
-
-# ════════════════════════════════════════════
-#  AUTH HELPERS
-# ════════════════════════════════════════════
-def generate_token():
-    import secrets
-    return secrets.token_hex(32)
-
-def get_current_user(req):
-    token = req.headers.get('Authorization','').replace('Bearer ','')
-    if not token:
-        return None
-    conn = get_db()
-    session = conn.execute(
-        'SELECT * FROM sessions WHERE token=? AND expires_at>?',
-        (token, time.time())
-    ).fetchone()
-    if not session:
-        conn.close()
-        return None
-    user = conn.execute(
-        'SELECT * FROM accounts WHERE id=?',
-        (session['account_id'],)
-    ).fetchone()
-    conn.close()
-    return dict(user) if user else None
-
-def get_descendants(conn, account_id):
-    children = conn.execute(
-        'SELECT * FROM accounts WHERE parent=?', (account_id,)
-    ).fetchall()
-    result = [dict(c) for c in children]
-    for child in children:
-        result += get_descendants(conn, child['id'])
-    return result
-
-def get_visible_ids(conn, user):
-    if user['role'] == 'superadmin':
-        all_accs = conn.execute('SELECT id FROM accounts').fetchall()
-        return [a['id'] for a in all_accs]
-    desc = get_descendants(conn, user['id'])
-    return [user['id']] + [d['id'] for d in desc]
-
-# ════════════════════════════════════════════
-#  LIVE PRICE CACHE
-# ════════════════════════════════════════════
 SCRIPTS = [
-    {'id':'n1','sym':'NIFTY','name':'NIFTY26MARFUT','exch':'NFO','exp':'30MAR','lot':50,'base':22512,'yahoo':'%5ENSEI'},
-    {'id':'n2','sym':'BANKNIFTY','name':'BANKNIFTY26MARFUT','exch':'NFO','exp':'26MAR','lot':15,'base':48150,'yahoo':'%5ENSEBANK'},
-    {'id':'n3','sym':'FINNIFTY','name':'FINNIFTY26MARFUT','exch':'NFO','exp':'25MAR','lot':40,'base':23050,'yahoo':None},
-    {'id':'s1','sym':'RELIANCE','name':'RELIANCE26MARFUT','exch':'NFO','exp':'27MAR','lot':250,'base':2940,'yahoo':'RELIANCE.NS'},
-    {'id':'s2','sym':'TCS','name':'TCS26MARFUT','exch':'NFO','exp':'27MAR','lot':150,'base':3808,'yahoo':'TCS.NS'},
-    {'id':'s3','sym':'HDFCBANK','name':'HDFCBANK26MARFUT','exch':'NFO','exp':'27MAR','lot':550,'base':1618,'yahoo':'HDFCBANK.NS'},
-    {'id':'s4','sym':'INFY','name':'INFY26MARFUT','exch':'NFO','exp':'27MAR','lot':300,'base':1541,'yahoo':'INFY.NS'},
-    {'id':'s5','sym':'ICICIBANK','name':'ICICIBANK26MARFUT','exch':'NFO','exp':'27MAR','lot':700,'base':1087,'yahoo':'ICICIBANK.NS'},
-    {'id':'s6','sym':'SBIN','name':'SBIN26MARFUT','exch':'NFO','exp':'27MAR','lot':1500,'base':809,'yahoo':'SBIN.NS'},
-    {'id':'s7','sym':'WIPRO','name':'WIPRO26MARFUT','exch':'NFO','exp':'27MAR','lot':1500,'base':450,'yahoo':'WIPRO.NS'},
-    {'id':'s8','sym':'TATAMOTORS','name':'TATAMOTORS26MARFUT','exch':'NFO','exp':'27MAR','lot':900,'base':965,'yahoo':'TATAMOTORS.NS'},
-    {'id':'s9','sym':'BAJFINANCE','name':'BAJFINANCE26MARFUT','exch':'NFO','exp':'27MAR','lot':125,'base':7140,'yahoo':'BAJFINANCE.NS'},
-    {'id':'s10','sym':'MARUTI','name':'MARUTI26MARFUT','exch':'NFO','exp':'27MAR','lot':25,'base':11540,'yahoo':'MARUTI.NS'},
-    {'id':'s11','sym':'AXISBANK','name':'AXISBANK26MARFUT','exch':'NFO','exp':'27MAR','lot':625,'base':1130,'yahoo':'AXISBANK.NS'},
-    {'id':'s12','sym':'LT','name':'LT26MARFUT','exch':'NFO','exp':'27MAR','lot':175,'base':3240,'yahoo':'LT.NS'},
+{‘id’:‘n1’,‘sym’:‘NIFTY’,‘yahoo’:’^NSEI’,‘base’:22512},
+{‘id’:‘n2’,‘sym’:‘BANKNIFTY’,‘yahoo’:’^NSEBANK’,‘base’:48150},
+{‘id’:‘n3’,‘sym’:‘FINNIFTY’,‘yahoo’:None,‘base’:23050},
+{‘id’:‘n4’,‘sym’:‘MIDCPNIFTY’,‘yahoo’:None,‘base’:12450},
+{‘id’:‘b1’,‘sym’:‘HDFCBANK’,‘yahoo’:‘HDFCBANK.NS’,‘base’:1618},
+{‘id’:‘b2’,‘sym’:‘ICICIBANK’,‘yahoo’:‘ICICIBANK.NS’,‘base’:1087},
+{‘id’:‘b3’,‘sym’:‘SBIN’,‘yahoo’:‘SBIN.NS’,‘base’:809},
+{‘id’:‘b4’,‘sym’:‘AXISBANK’,‘yahoo’:‘AXISBANK.NS’,‘base’:1130},
+{‘id’:‘b5’,‘sym’:‘KOTAKBANK’,‘yahoo’:‘KOTAKBANK.NS’,‘base’:1789},
+{‘id’:‘t1’,‘sym’:‘TCS’,‘yahoo’:‘TCS.NS’,‘base’:3808},
+{‘id’:‘t2’,‘sym’:‘INFY’,‘yahoo’:‘INFY.NS’,‘base’:1541},
+{‘id’:‘t3’,‘sym’:‘WIPRO’,‘yahoo’:‘WIPRO.NS’,‘base’:450},
+{‘id’:‘t4’,‘sym’:‘HCLTECH’,‘yahoo’:‘HCLTECH.NS’,‘base’:1520},
+{‘id’:‘t5’,‘sym’:‘TECHM’,‘yahoo’:‘TECHM.NS’,‘base’:1350},
+{‘id’:‘o1’,‘sym’:‘RELIANCE’,‘yahoo’:‘RELIANCE.NS’,‘base’:2940},
+{‘id’:‘o2’,‘sym’:‘ONGC’,‘yahoo’:‘ONGC.NS’,‘base’:256},
+{‘id’:‘o3’,‘sym’:‘BPCL’,‘yahoo’:‘BPCL.NS’,‘base’:298},
+{‘id’:‘a1’,‘sym’:‘TATAMOTORS’,‘yahoo’:‘TATAMOTORS.NS’,‘base’:965},
+{‘id’:‘a2’,‘sym’:‘MARUTI’,‘yahoo’:‘MARUTI.NS’,‘base’:11540},
+{‘id’:‘a3’,‘sym’:‘M&M’,‘yahoo’:‘M&M.NS’,‘base’:2850},
+{‘id’:‘f1’,‘sym’:‘BAJFINANCE’,‘yahoo’:‘BAJFINANCE.NS’,‘base’:7140},
+{‘id’:‘f2’,‘sym’:‘BAJAJFINSV’,‘yahoo’:‘BAJAJFINSV.NS’,‘base’:1620},
+{‘id’:‘f3’,‘sym’:‘HDFCLIFE’,‘yahoo’:‘HDFCLIFE.NS’,‘base’:620},
+{‘id’:‘f4’,‘sym’:‘SBILIFE’,‘yahoo’:‘SBILIFE.NS’,‘base’:1420},
+{‘id’:‘p1’,‘sym’:‘SUNPHARMA’,‘yahoo’:‘SUNPHARMA.NS’,‘base’:1680},
+{‘id’:‘p2’,‘sym’:‘DRREDDY’,‘yahoo’:‘DRREDDY.NS’,‘base’:5450},
+{‘id’:‘p3’,‘sym’:‘CIPLA’,‘yahoo’:‘CIPLA.NS’,‘base’:1490},
+{‘id’:‘m1’,‘sym’:‘TATASTEEL’,‘yahoo’:‘TATASTEEL.NS’,‘base’:142},
+{‘id’:‘m2’,‘sym’:‘HINDALCO’,‘yahoo’:‘HINDALCO.NS’,‘base’:598},
+{‘id’:‘m3’,‘sym’:‘JSWSTEEL’,‘yahoo’:‘JSWSTEEL.NS’,‘base’:890},
+{‘id’:‘g1’,‘sym’:‘HINDUNILVR’,‘yahoo’:‘HINDUNILVR.NS’,‘base’:2380},
+{‘id’:‘g2’,‘sym’:‘ITC’,‘yahoo’:‘ITC.NS’,‘base’:428},
+{‘id’:‘i1’,‘sym’:‘LT’,‘yahoo’:‘LT.NS’,‘base’:3240},
+{‘id’:‘i2’,‘sym’:‘ADANIPORTS’,‘yahoo’:‘ADANIPORTS.NS’,‘base’:1245},
+{‘id’:‘i3’,‘sym’:‘NTPC’,‘yahoo’:‘NTPC.NS’,‘base’:352},
+{‘id’:‘x1’,‘sym’:‘TITAN’,‘yahoo’:‘TITAN.NS’,‘base’:3380},
+{‘id’:‘x2’,‘sym’:‘ASIANPAINT’,‘yahoo’:‘ASIANPAINT.NS’,‘base’:2420},
+{‘id’:‘x3’,‘sym’:‘ZOMATO’,‘yahoo’:‘ZOMATO.NS’,‘base’:218},
 ]
 
-price_cache = {s['id']: s['base'] for s in SCRIPTS}
-price_cache['NIFTY'] = 22512
-price_cache['SENSEX'] = 73200
-last_price_update = 0
+# Price cache — starts with base prices
 
-def fetch_yahoo_price(symbol):
-    try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
-        req = urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read())
-            price = data['chart']['result'][0]['meta']['regularMarketPrice']
-            return float(price)
-    except:
-        return None
+price_cache = {s[‘id’]: s[‘base’] for s in SCRIPTS}
+price_cache[‘NIFTY’] = 22512
+price_cache[‘SENSEX’] = 73200
+last_updated = 0
 
-def update_prices():
-    global last_price_update
-    while True:
-        try:
-            # Fetch Nifty
-            p = fetch_yahoo_price('%5ENSEI')
-            if p: price_cache['NIFTY'] = p
+# ── YAHOO FINANCE PRICE FETCH ──
 
-            # Fetch Sensex
-            p = fetch_yahoo_price('%5EBSESN')
-            if p: price_cache['SENSEX'] = p
+def fetch_yahoo(symbol):
+try:
+url = f”https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d”
+req = urllib.request.Request(url, headers={
+‘User-Agent’: ‘Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36’
+})
+with urllib.request.urlopen(req, timeout=8) as resp:
+data = json.loads(resp.read())
+result = data[‘chart’][‘result’][0]
+price = result[‘meta’][‘regularMarketPrice’]
+return round(float(price), 2)
+except Exception as e:
+return None
 
-            # Fetch stocks
-            for sc in SCRIPTS:
-                if sc.get('yahoo'):
-                    p = fetch_yahoo_price(sc['yahoo'])
-                    if p:
-                        price_cache[sc['id']] = p
-                    else:
-                        # Simulate small movement if fetch fails
-                        price_cache[sc['id']] *= (1 + (0.0005 if time.time() % 2 > 1 else -0.0003))
+def update_all_prices():
+global last_updated
+while True:
+try:
+print(f”[{datetime.now().strftime(’%H:%M:%S’)}] Fetching live prices…”)
+
+```
+        # Fetch Nifty
+        p = fetch_yahoo('^NSEI')
+        if p:
+            price_cache['NIFTY'] = p
+            price_cache['n1'] = p
+            print(f"  NIFTY: ₹{p}")
+
+        # Fetch Sensex
+        p = fetch_yahoo('^BSESN')
+        if p:
+            price_cache['SENSEX'] = p
+            print(f"  SENSEX: ₹{p}")
+
+        # Fetch BankNifty
+        p = fetch_yahoo('^NSEBANK')
+        if p:
+            price_cache['n2'] = p
+            print(f"  BANKNIFTY: ₹{p}")
+
+        # Fetch all stocks
+        for sc in SCRIPTS:
+            if sc.get('yahoo') and sc['id'] not in ['n1','n2']:
+                p = fetch_yahoo(sc['yahoo'])
+                if p:
+                    price_cache[sc['id']] = p
+                    print(f"  {sc['sym']}: ₹{p}")
                 else:
-                    price_cache[sc['id']] *= (1 + (0.0005 if time.time() % 2 > 1 else -0.0003))
+                    # Simulate small movement if fetch fails
+                    curr = price_cache.get(sc['id'], sc['base'])
+                    price_cache[sc['id']] = round(curr * (1 + (0.0003 if time.time()%2>1 else -0.0002)), 2)
+                time.sleep(0.3)  # Small delay between requests
 
-            last_price_update = time.time()
-        except Exception as e:
-            print(f"Price update error: {e}")
+        last_updated = int(time.time())
+        print(f"  ✅ All prices updated at {datetime.now().strftime('%H:%M:%S')}")
 
-        time.sleep(60)  # Update every 60 seconds
+    except Exception as e:
+        print(f"Price update error: {e}")
 
-# Start price updater thread
-price_thread = threading.Thread(target=update_prices, daemon=True)
+    # Update every 3 minutes (Yahoo Finance allows this)
+    time.sleep(180)
+```
+
+# Start price thread
+
+price_thread = threading.Thread(target=update_all_prices, daemon=True)
 price_thread.start()
 
-# ════════════════════════════════════════════
-#  API ROUTES
-# ════════════════════════════════════════════
-
-@app.route('/api/login', methods=['POST'])
-def login():
-    data = request.json
-    username = data.get('username','').upper()
-    password = data.get('password','')
-    role = data.get('role','')
-
-    conn = get_db()
-    user = conn.execute(
-        'SELECT * FROM accounts WHERE username=? AND password=? AND role=? AND active=1',
-        (username, hash_pass(password), role)
-    ).fetchone()
-
-    if not user:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
-
-    token = generate_token()
-    expires = time.time() + (24 * 3600)  # 24 hours
-    conn.execute(
-        'INSERT INTO sessions (token, account_id, created_at, expires_at) VALUES (?,?,?,?)',
-        (token, user['id'], time.time(), expires)
-    )
-    conn.commit()
-    conn.close()
-
-    return jsonify({
-        'success': True,
-        'token': token,
-        'user': {
-            'id': user['id'],
-            'name': user['name'],
-            'username': user['username'],
-            'role': user['role'],
-            'parent': user['parent'],
-            'capital': user['capital'],
-            'm2m': user['m2m_limit'],
-            'brokerage': user['brokerage'],
-            'office': user['office']
-        }
-    })
-
-@app.route('/api/logout', methods=['POST'])
-def logout():
-    token = request.headers.get('Authorization','').replace('Bearer ','')
-    conn = get_db()
-    conn.execute('DELETE FROM sessions WHERE token=?', (token,))
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True})
-
-@app.route('/api/prices', methods=['GET'])
-def get_prices():
-    return jsonify({
-        'success': True,
-        'prices': price_cache,
-        'scripts': SCRIPTS,
-        'nifty': price_cache.get('NIFTY', 22512),
-        'sensex': price_cache.get('SENSEX', 73200),
-        'updated_at': last_price_update
-    })
-
-@app.route('/api/accounts', methods=['GET'])
-def get_accounts():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False, 'message': 'Unauthorized'}), 401
-
-    conn = get_db()
-    visible_ids = get_visible_ids(conn, user)
-    accounts = conn.execute(
-        f'SELECT * FROM accounts WHERE id IN ({",".join("?"*len(visible_ids))})',
-        visible_ids
-    ).fetchall()
-    conn.close()
-
-    accs = []
-    for a in accounts:
-        d = dict(a)
-        d.pop('password', None)  # Never send password
-        accs.append(d)
-
-    return jsonify({'success': True, 'accounts': accs})
-
-@app.route('/api/accounts', methods=['POST'])
-def create_account():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False, 'message': 'Unauthorized'}), 401
-
-    role_map = {'superadmin':'master','master':'subadmin','subadmin':'sub'}
-    allowed_role = role_map.get(user['role'])
-    if not allowed_role:
-        return jsonify({'success': False, 'message': 'Cannot create accounts'}), 403
-
-    data = request.json
-    name = data.get('name','').strip()
-    username = data.get('username','').strip().upper()
-    password = data.get('password','')
-    role = data.get('role', allowed_role)
-    capital = float(data.get('capital', 1000000))
-    m2m = float(data.get('m2m', 20000))
-    brokerage = float(data.get('brokerage', 0.05))
-    office = data.get('office', user['office'])
-
-    if not name or not username or not password:
-        return jsonify({'success': False, 'message': 'Missing fields'}), 400
-
-    conn = get_db()
-    existing = conn.execute('SELECT id FROM accounts WHERE username=?', (username,)).fetchone()
-    if existing:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Username already exists'}), 400
-
-    acc_id = 'ACC_' + str(int(time.time()))
-    conn.execute('''INSERT INTO accounts 
-        (id, name, username, password, role, parent, capital, m2m_limit, brokerage, office, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-        (acc_id, name, username, hash_pass(password), role, user['id'],
-         capital, m2m, brokerage, office, time.time()))
-    conn.commit()
-    conn.close()
-
-    return jsonify({'success': True, 'message': f'Account {username} created!', 'id': acc_id})
-
-@app.route('/api/accounts/<acc_id>/brokerage', methods=['PUT'])
-def update_brokerage(acc_id):
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-
-    conn = get_db()
-    target = conn.execute('SELECT * FROM accounts WHERE id=?', (acc_id,)).fetchone()
-    if not target:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Account not found'}), 404
-
-    visible = get_visible_ids(conn, user)
-    if acc_id not in visible:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Access denied'}), 403
-
-    brokerage = float(request.json.get('brokerage', 0.05))
-    conn.execute('UPDATE accounts SET brokerage=? WHERE id=?', (brokerage, acc_id))
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True})
-
-@app.route('/api/accounts/<acc_id>/toggle', methods=['PUT'])
-def toggle_account(acc_id):
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-
-    conn = get_db()
-    visible = get_visible_ids(conn, user)
-    if acc_id not in visible:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Access denied'}), 403
-
-    target = conn.execute('SELECT * FROM accounts WHERE id=?', (acc_id,)).fetchone()
-    new_active = 0 if target['active'] else 1
-    conn.execute('UPDATE accounts SET active=? WHERE id=?', (new_active, acc_id))
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True, 'active': new_active})
-
-@app.route('/api/accounts/<acc_id>/change-password', methods=['PUT'])
-def change_password(acc_id):
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-    if user['id'] != acc_id:
-        return jsonify({'success': False, 'message': 'Can only change own password'}), 403
-
-    data = request.json
-    old_pass = data.get('old_password','')
-    new_pass = data.get('new_password','')
-
-    conn = get_db()
-    acc = conn.execute('SELECT * FROM accounts WHERE id=? AND password=?',
-                       (acc_id, hash_pass(old_pass))).fetchone()
-    if not acc:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Wrong current password'}), 400
-
-    conn.execute('UPDATE accounts SET password=? WHERE id=?', (hash_pass(new_pass), acc_id))
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True})
-
-@app.route('/api/trades', methods=['GET'])
-def get_trades():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-
-    conn = get_db()
-    visible_ids = get_visible_ids(conn, user)
-
-    # Filters
-    account_id = request.args.get('account_id')
-    week = request.args.get('week')
-    flagged_only = request.args.get('flagged') == 'true'
-
-    query = f'SELECT * FROM trades WHERE account_id IN ({",".join("?"*len(visible_ids))})'
-    params = list(visible_ids)
-
-    if account_id and account_id != 'all':
-        query += ' AND account_id=?'
-        params.append(account_id)
-
-    if week == 'this':
-        week_start = datetime.now()
-        week_start = week_start - timedelta(days=week_start.weekday())
-        week_start = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
-        query += ' AND time>=?'
-        params.append(week_start.timestamp())
-    elif week == 'last':
-        now = datetime.now()
-        this_week = now - timedelta(days=now.weekday())
-        this_week = this_week.replace(hour=0, minute=0, second=0, microsecond=0)
-        last_week = this_week - timedelta(days=7)
-        query += ' AND time>=? AND time<?'
-        params += [last_week.timestamp(), this_week.timestamp()]
-
-    if flagged_only:
-        query += ' AND flagged=1'
-
-    query += ' ORDER BY time DESC LIMIT 500'
-    trades = conn.execute(query, params).fetchall()
-    conn.close()
-
-    return jsonify({'success': True, 'trades': [dict(t) for t in trades]})
-
-@app.route('/api/trades', methods=['POST'])
-def place_trade():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-
-    data = request.json
-    script_id = data.get('script_id')
-    order_type = data.get('type','BUY')
-    lots = int(data.get('lots', 1))
-    account_id = data.get('account_id', user['id'])
-
-    # Verify access
-    conn = get_db()
-    visible = get_visible_ids(conn, user)
-    if account_id not in visible:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Access denied'}), 403
-
-    target_acc = conn.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
-    if not target_acc or not target_acc['active']:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Account not active'}), 400
-
-    # Get script
-    script = next((s for s in SCRIPTS if s['id'] == script_id), None)
-    if not script:
-        conn.close()
-        return jsonify({'success': False, 'message': 'Invalid script'}), 400
-
-    price = price_cache.get(script_id, script['base'])
-    qty = lots * script['lot']
-    value = price * qty
-    brokerage = round(value * target_acc['brokerage'] / 100, 2)
-
-    # 15-minute flag check
-    prev_trades = conn.execute(
-        'SELECT * FROM trades WHERE account_id=? AND script_id=? AND type!=? ORDER BY time DESC LIMIT 1',
-        (account_id, script_id, order_type)
-    ).fetchone()
-
-    flagged = 0
-    if prev_trades and (time.time() - prev_trades['time']) < 900:
-        flagged = 1
-
-    trade_id = f"TR_{int(time.time()*1000)}_{account_id[:4]}"
-    conn.execute('''INSERT INTO trades 
-        (id, account_id, script_id, symbol, exch, type, qty, price, value, brokerage, time, flagged, placed_by)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-        (trade_id, account_id, script_id, script['name'], script['exch'],
-         order_type, qty, round(price, 2), round(value, 2), brokerage,
-         time.time(), flagged, user['id']))
-    conn.commit()
-    conn.close()
-
-    return jsonify({
-        'success': True,
-        'trade_id': trade_id,
-        'flagged': bool(flagged),
-        'price': round(price, 2),
-        'qty': qty,
-        'value': round(value, 2),
-        'brokerage': brokerage
-    })
-
-@app.route('/api/watchlist', methods=['GET'])
-def get_watchlist():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-    conn = get_db()
-    wl = conn.execute('SELECT script_id FROM watchlist WHERE account_id=?', (user['id'],)).fetchall()
-    conn.close()
-    return jsonify({'success': True, 'watchlist': [w['script_id'] for w in wl]})
-
-@app.route('/api/watchlist/<script_id>', methods=['POST', 'DELETE'])
-def toggle_watchlist(script_id):
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-    conn = get_db()
-    if request.method == 'POST':
-        conn.execute('INSERT OR IGNORE INTO watchlist (account_id, script_id) VALUES (?,?)',
-                     (user['id'], script_id))
-    else:
-        conn.execute('DELETE FROM watchlist WHERE account_id=? AND script_id=?',
-                     (user['id'], script_id))
-    conn.commit()
-    conn.close()
-    return jsonify({'success': True})
-
-@app.route('/api/bills', methods=['GET'])
-def get_bills():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-
-    conn = get_db()
-    visible_ids = get_visible_ids(conn, user)
-    account_id = request.args.get('account_id', 'all')
-
-    if account_id != 'all':
-        query_ids = [account_id] if account_id in visible_ids else []
-    else:
-        query_ids = visible_ids
-
-    if not query_ids:
-        conn.close()
-        return jsonify({'success': True, 'bills': []})
-
-    trades = conn.execute(
-        f'SELECT * FROM trades WHERE account_id IN ({",".join("?"*len(query_ids))}) ORDER BY time DESC',
-        query_ids
-    ).fetchall()
-    conn.close()
-
-    # Group by week
-    week_map = {}
-    for t in trades:
-        t = dict(t)
-        dt = datetime.fromtimestamp(t['time'])
-        week_start = dt - timedelta(days=dt.weekday())
-        week_start = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
-        key = str(week_start.timestamp())
-        if key not in week_map:
-            week_map[key] = {'week_start': week_start.strftime('%d %b %Y'), 'ts': week_start.timestamp(), 'trades': []}
-        week_map[key]['trades'].append(t)
-
-    bills = []
-    for week in sorted(week_map.values(), key=lambda x: -x['ts']):
-        by_script = {}
-        for t in week['trades']:
-            sym = t['symbol']
-            if sym not in by_script:
-                by_script[sym] = {'symbol': sym, 'buys': [], 'sells': [], 'brokerage': 0}
-            by_script[sym]['brokerage'] += t['brokerage']
-            if t['type'] == 'BUY':
-                by_script[sym]['buys'].append(t)
-            else:
-                by_script[sym]['sells'].append(t)
-
-        total_pl = 0
-        total_brok = 0
-        scripts_data = []
-        for sc in by_script.values():
-            pl = 0
-            for s in sc['sells']:
-                b = sc['buys'][0] if sc['buys'] else None
-                if b:
-                    pl += (s['price'] - b['price']) * s['qty']
-            total_pl += pl
-            total_brok += sc['brokerage']
-            scripts_data.append({'symbol': sc['symbol'], 'pl': round(pl,2), 'brokerage': round(sc['brokerage'],2)})
-
-        bills.append({
-            'week_start': week['week_start'],
-            'ts': week['ts'],
-            'scripts': scripts_data,
-            'total_pl': round(total_pl, 2),
-            'total_brokerage': round(total_brok, 2),
-            'net': round(total_pl - total_brok, 2),
-            'trade_count': len(week['trades'])
-        })
-
-    return jsonify({'success': True, 'bills': bills})
-
-@app.route('/api/settlement', methods=['GET'])
-def get_settlement():
-    user = get_current_user(request)
-    if not user:
-        return jsonify({'success': False}), 401
-
-    conn = get_db()
-    visible_ids = get_visible_ids(conn, user)
-
-    # Get this week's trades
-    now = datetime.now()
-    week_start = now - timedelta(days=now.weekday())
-    week_start = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
-
-    trades = conn.execute(
-        f'''SELECT t.*, a.username, a.name, a.brokerage as acc_brok 
-            FROM trades t JOIN accounts a ON t.account_id=a.id
-            WHERE t.account_id IN ({",".join("?"*len(visible_ids))}) AND t.time>=?
-            ORDER BY t.time DESC''',
-        visible_ids + [week_start.timestamp()]
-    ).fetchall()
-    conn.close()
-
-    # Group by account
-    by_acc = {}
-    for t in trades:
-        t = dict(t)
-        aid = t['account_id']
-        if aid not in by_acc:
-            by_acc[aid] = {'account_id': aid, 'username': t['username'],
-                           'name': t['name'], 'trades': [], 'gross_pl': 0, 'brokerage': 0}
-        by_acc[aid]['trades'].append(t)
-        by_acc[aid]['brokerage'] += t['brokerage']
-
-    result = []
-    total_gross = 0
-    total_brok = 0
-    for acc in by_acc.values():
-        buys = [t for t in acc['trades'] if t['type'] == 'BUY']
-        sells = [t for t in acc['trades'] if t['type'] == 'SELL']
-        pl = sum((s['price'] - b['price']) * s['qty']
-                 for s, b in zip(sells, buys) if buys)
-        acc['gross_pl'] = round(pl, 2)
-        acc['net'] = round(pl - acc['brokerage'], 2)
-        total_gross += pl
-        total_brok += acc['brokerage']
-        result.append(acc)
-
-    return jsonify({
-        'success': True,
-        'settlement': result,
-        'total_gross': round(total_gross, 2),
-        'total_brokerage': round(total_brok, 2),
-        'total_net': round(total_gross - total_brok, 2),
-        'week': week_start.strftime('Week %W, %Y')
-    })
-
-@app.route('/api/health', methods=['GET'])
+# ── DATABASE ──
+
+def get_db():
+conn = sqlite3.connect(DB_PATH)
+conn.row_factory = sqlite3.Row
+return conn
+
+def init_db():
+conn = get_db()
+c = conn.cursor()
+c.execute(’’‘CREATE TABLE IF NOT EXISTS accounts (
+id TEXT PRIMARY KEY, name TEXT, username TEXT UNIQUE,
+password TEXT, role TEXT, parent TEXT,
+capital REAL DEFAULT 1000000, m2m REAL DEFAULT 20000,
+brokerage REAL DEFAULT 0.05, office TEXT DEFAULT ‘’,
+active INTEGER DEFAULT 1, created_at REAL DEFAULT 0
+)’’’)
+c.execute(’’‘CREATE TABLE IF NOT EXISTS trades (
+id TEXT PRIMARY KEY, account_id TEXT, script_id TEXT,
+symbol TEXT, exch TEXT, type TEXT, qty REAL, price REAL,
+value REAL, brokerage REAL DEFAULT 0, ts REAL,
+flagged INTEGER DEFAULT 0, placed_by TEXT
+)’’’)
+c.execute(’’‘CREATE TABLE IF NOT EXISTS sessions (
+token TEXT PRIMARY KEY, account_id TEXT,
+created_at REAL, expires_at REAL
+)’’’)
+conn.commit()
+# Seed accounts if empty
+if not c.execute(‘SELECT COUNT(*) FROM accounts’).fetchone()[0]:
+seed(c)
+conn.commit()
+conn.close()
+
+def hash_pw(p): return hashlib.sha256(p.encode()).hexdigest()
+
+def seed(c):
+accs = [
+(‘SA’,‘Super Admin’,‘ADMIN’,‘admin123’,‘superadmin’,None,50000000,500000,0,‘HQ’),
+(‘M1’,‘Mumbai Master’,‘MASTER1’,‘m123’,‘master’,‘SA’,5000000,100000,0.05,‘Mumbai’),
+(‘M2’,‘Delhi Master’,‘MASTER2’,‘m456’,‘master’,‘SA’,3000000,60000,0.04,‘Delhi’),
+(‘SA1’,‘Andheri Sub Admin’,‘SUBADMIN1’,‘sa123’,‘subadmin’,‘M1’,2000000,30000,0.05,‘Andheri’),
+(‘SA2’,‘Bandra Sub Admin’,‘SUBADMIN2’,‘sa456’,‘subadmin’,‘M1’,1500000,25000,0.05,‘Bandra’),
+(‘SA3’,‘CP Sub Admin’,‘SUBADMIN3’,‘sa789’,‘subadmin’,‘M2’,1000000,20000,0.04,‘CP Delhi’),
+(‘T1’,‘Rahul Sharma’,‘TRADER1’,‘t123’,‘sub’,‘SA1’,500000,10000,0.05,‘Andheri’),
+(‘T2’,‘Priya Patel’,‘TRADER2’,‘t456’,‘sub’,‘SA1’,300000,8000,0.05,‘Andheri’),
+(‘T3’,‘Amit Singh’,‘TRADER3’,‘t789’,‘sub’,‘SA2’,400000,9000,0.05,‘Bandra’),
+(‘T4’,‘Sneha Gupta’,‘TRADER4’,‘t000’,‘sub’,‘SA3’,250000,6000,0.04,‘CP Delhi’),
+]
+for a in accs:
+c.execute(‘INSERT OR IGNORE INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,1,?)’,
+(a[0],a[1],a[2],hash_pw(a[3]),a[4],a[5],a[6],a[7],a[8],a[9],time.time()))
+
+def gen_token():
+import secrets
+return secrets.token_hex(32)
+
+def get_user(req):
+token = req.headers.get(‘Authorization’,’’).replace(‘Bearer ‘,’’)
+if not token: return None
+conn = get_db()
+s = conn.execute(‘SELECT * FROM sessions WHERE token=? AND expires_at>?’,(token,time.time())).fetchone()
+if not s: conn.close(); return None
+u = conn.execute(‘SELECT * FROM accounts WHERE id=?’,(s[‘account_id’],)).fetchone()
+conn.close()
+return dict(u) if u else None
+
+def get_descendants(conn, aid):
+kids = conn.execute(‘SELECT * FROM accounts WHERE parent=?’,(aid,)).fetchall()
+res = [dict(k) for k in kids]
+for k in kids: res += get_descendants(conn, k[‘id’])
+return res
+
+def visible_ids(conn, user):
+if user[‘role’]==‘superadmin’:
+return [a[‘id’] for a in conn.execute(‘SELECT id FROM accounts’).fetchall()]
+return [user[‘id’]] + [d[‘id’] for d in get_descendants(conn, user[‘id’])]
+
+# ── ROUTES ──
+
+@app.route(’/api/health’)
 def health():
-    return jsonify({'status': 'ok', 'time': datetime.now().isoformat()})
+return jsonify({‘status’:‘ok’,‘time’:datetime.now().isoformat(),‘prices_updated’:last_updated})
 
-@app.route('/')
-def index():
-    return jsonify({'message': 'TradePro API Running!', 'version': '1.0'})
+@app.route(’/’)
+def home():
+return jsonify({‘message’:‘TradePro API v2.0 — Live!’,‘prices’:len(price_cache)})
 
-if __name__ == '__main__':
-    init_db()
-    print("TradePro Backend Starting...")
-    print("Database initialized!")
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)), debug=False)
+@app.route(’/api/prices’)
+def get_prices():
+return jsonify({
+‘success’: True,
+‘prices’: price_cache,
+‘nifty’: price_cache.get(‘NIFTY’, 22512),
+‘sensex’: price_cache.get(‘SENSEX’, 73200),
+‘updated_at’: last_updated,
+‘scripts’: SCRIPTS
+})
+
+@app.route(’/api/login’, methods=[‘POST’])
+def login():
+d = request.json
+u = d.get(‘username’,’’).upper()
+p = d.get(‘password’,’’)
+r = d.get(‘role’,’’)
+conn = get_db()
+acc = conn.execute(
+‘SELECT * FROM accounts WHERE username=? AND password=? AND role=? AND active=1’,
+(u, hash_pw(p), r)
+).fetchone()
+if not acc:
+conn.close()
+return jsonify({‘success’:False,‘message’:‘Invalid credentials’}), 401
+token = gen_token()
+conn.execute(‘INSERT INTO sessions VALUES (?,?,?,?)’,
+(token, acc[‘id’], time.time(), time.time()+86400))
+conn.commit()
+conn.close()
+return jsonify({
+‘success’: True, ‘token’: token,
+‘user’: {
+‘id’:acc[‘id’],‘name’:acc[‘name’],‘username’:acc[‘username’],
+‘role’:acc[‘role’],‘parent’:acc[‘parent’],‘capital’:acc[‘capital’],
+‘m2m’:acc[‘m2m’],‘brokerage’:acc[‘brokerage’],‘office’:acc[‘office’]
+}
+})
+
+@app.route(’/api/logout’, methods=[‘POST’])
+def logout():
+token = request.headers.get(‘Authorization’,’’).replace(‘Bearer ‘,’’)
+conn = get_db()
+conn.execute(‘DELETE FROM sessions WHERE token=?’,(token,))
+conn.commit(); conn.close()
+return jsonify({‘success’:True})
+
+@app.route(’/api/accounts’, methods=[‘GET’])
+def get_accounts():
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+conn = get_db()
+ids = visible_ids(conn, user)
+accs = conn.execute(
+f’SELECT * FROM accounts WHERE id IN ({”,”.join(”?”*len(ids))})’, ids
+).fetchall()
+conn.close()
+result = []
+for a in accs:
+d = dict(a); d.pop(‘password’,None); result.append(d)
+return jsonify({‘success’:True,‘accounts’:result})
+
+@app.route(’/api/accounts’, methods=[‘POST’])
+def create_account():
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+role_map = {‘superadmin’:‘master’,‘master’:‘subadmin’,‘subadmin’:‘sub’}
+allowed = role_map.get(user[‘role’])
+if not allowed: return jsonify({‘success’:False,‘message’:‘Cannot create’}), 403
+d = request.json
+nm=d.get(‘name’,’’).strip(); un=d.get(‘username’,’’).strip().upper()
+pw=d.get(‘password’,’’); role=d.get(‘role’,allowed)
+cap=float(d.get(‘capital’,1000000)); m2m=float(d.get(‘m2m’,20000))
+brok=float(d.get(‘brokerage’,0.05)); off=d.get(‘office’,user[‘office’])
+if not nm or not un or not pw: return jsonify({‘success’:False,‘message’:‘Missing fields’}), 400
+conn = get_db()
+if conn.execute(‘SELECT id FROM accounts WHERE username=?’,(un,)).fetchone():
+conn.close(); return jsonify({‘success’:False,‘message’:‘Username exists’}), 400
+aid = ‘A’+str(int(time.time()))
+conn.execute(‘INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,1,?)’,
+(aid,nm,un,hash_pw(pw),role,user[‘id’],cap,m2m,brok,off,time.time()))
+conn.commit(); conn.close()
+return jsonify({‘success’:True,‘message’:f’{un} created!’,‘id’:aid})
+
+@app.route(’/api/accounts/<aid>/toggle’, methods=[‘PUT’])
+def toggle_account(aid):
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+conn = get_db()
+ids = visible_ids(conn, user)
+if aid not in ids: conn.close(); return jsonify({‘success’:False}), 403
+acc = conn.execute(‘SELECT * FROM accounts WHERE id=?’,(aid,)).fetchone()
+new = 0 if acc[‘active’] else 1
+conn.execute(‘UPDATE accounts SET active=? WHERE id=?’,(new,aid))
+conn.commit(); conn.close()
+return jsonify({‘success’:True,‘active’:new})
+
+@app.route(’/api/accounts/<aid>/brokerage’, methods=[‘PUT’])
+def update_brok(aid):
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+conn = get_db()
+ids = visible_ids(conn, user)
+if aid not in ids: conn.close(); return jsonify({‘success’:False}), 403
+brok = float(request.json.get(‘brokerage’,0.05))
+conn.execute(‘UPDATE accounts SET brokerage=? WHERE id=?’,(brok,aid))
+conn.commit(); conn.close()
+return jsonify({‘success’:True})
+
+@app.route(’/api/trades’, methods=[‘GET’])
+def get_trades():
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+conn = get_db()
+ids = visible_ids(conn, user)
+aid = request.args.get(‘account_id’)
+week = request.args.get(‘week’)
+q = f’SELECT * FROM trades WHERE account_id IN ({”,”.join(”?”*len(ids))})’
+params = list(ids)
+if aid and aid!=‘all’: q+=’ AND account_id=?’; params.append(aid)
+if week==‘this’:
+ws=datetime.now(); ws=ws-timedelta(days=(ws.weekday())); ws=ws.replace(hour=0,minute=0,second=0,microsecond=0)
+q+=’ AND ts>=?’; params.append(ws.timestamp())
+elif week==‘last’:
+now=datetime.now(); ws=now-timedelta(days=now.weekday()); ws=ws.replace(hour=0,minute=0,second=0,microsecond=0)
+ls=ws-timedelta(days=7); q+=’ AND ts>=? AND ts<?’; params+=[ls.timestamp(),ws.timestamp()]
+q+=’ ORDER BY ts DESC LIMIT 1000’
+trades = conn.execute(q, params).fetchall()
+conn.close()
+return jsonify({‘success’:True,‘trades’:[dict(t) for t in trades]})
+
+@app.route(’/api/trades’, methods=[‘POST’])
+def place_trade():
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+d = request.json
+sid=d.get(‘script_id’); otype=d.get(‘type’,‘BUY’)
+lots=int(d.get(‘lots’,1)); aid=d.get(‘account_id’,user[‘id’])
+conn = get_db()
+ids = visible_ids(conn, user)
+if aid not in ids: conn.close(); return jsonify({‘success’:False,‘message’:‘Access denied’}), 403
+acc = conn.execute(‘SELECT * FROM accounts WHERE id=? AND active=1’,(aid,)).fetchone()
+if not acc: conn.close(); return jsonify({‘success’:False,‘message’:‘Account not active’}), 400
+sc = next((s for s in SCRIPTS if s[‘id’]==sid), None)
+if not sc: conn.close(); return jsonify({‘success’:False,‘message’:‘Invalid script’}), 400
+price = price_cache.get(sid, sc[‘base’])
+qty = lots * 50  # default lot
+val = round(price * qty, 2)
+brok = round(val * acc[‘brokerage’] / 100, 2)
+# 15-min flag check
+prev = conn.execute(
+‘SELECT * FROM trades WHERE account_id=? AND script_id=? AND type!=? ORDER BY ts DESC LIMIT 1’,
+(aid,sid,otype)
+).fetchone()
+flagged = 1 if prev and (time.time()-prev[‘ts’])<900 else 0
+tid = ‘T’+str(int(time.time()*1000))
+conn.execute(‘INSERT INTO trades VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)’,
+(tid,aid,sid,sc[‘sym’]+‘26MARFUT’,‘NFO’,otype,qty,round(price,2),val,brok,time.time(),flagged,user[‘id’]))
+conn.commit(); conn.close()
+return jsonify({‘success’:True,‘trade_id’:tid,‘price’:round(price,2),‘qty’:qty,‘flagged’:bool(flagged)})
+
+@app.route(’/api/settlement’, methods=[‘GET’])
+def get_settlement():
+user = get_user(request)
+if not user: return jsonify({‘success’:False}), 401
+conn = get_db()
+ids = visible_ids(conn, user)
+now = datetime.now()
+ws = now-timedelta(days=(now.weekday())); ws=ws.replace(hour=0,minute=0,second=0,microsecond=0)
+trades = conn.execute(
+f’SELECT t.*,a.username,a.name,a.brokerage as acc_brok FROM trades t JOIN accounts a ON t.account_id=a.id WHERE t.account_id IN ({”,”.join(”?”*len(ids))}) AND t.ts>=? ORDER BY t.ts DESC’,
+ids+[ws.timestamp()]
+).fetchall()
+conn.close()
+by_acc={}
+for t in trades:
+t=dict(t); aid2=t[‘account_id’]
+if aid2 not in by_acc: by_acc[aid2]={‘username’:t[‘username’],‘name’:t[‘name’],‘trades’:[],‘brok’:0}
+by_acc[aid2][‘trades’].append(t); by_acc[aid2][‘brok’]+=t[‘brokerage’]
+result=[]
+for acc2 in by_acc.values():
+buys=[t for t in acc2[‘trades’] if t[‘type’]==‘BUY’]
+sells=[t for t in acc2[‘trades’] if t[‘type’]==‘SELL’]
+pl=sum((s[‘price’]-b[‘price’])*s[‘qty’] for s,b in zip(sells,buys) if buys)
+acc2[‘pl’]=round(pl,2); acc2[‘net’]=round(pl-acc2[‘brok’],2); result.append(acc2)
+total_pl=sum(a[‘pl’] for a in result)
+total_brok=sum(a[‘brok’] for a in result)
+return jsonify({‘success’:True,‘settlement’:result,‘total_pl’:round(total_pl,2),‘total_brok’:round(total_brok,2),‘total_net’:round(total_pl-total_brok,2)})
+
+if **name** == ‘**main**’:
+init_db()
+print(“TradePro Backend v2.0 Starting…”)
+print(f”Yahoo Finance prices loading for {len(SCRIPTS)} scripts…”)
+app.run(host=‘0.0.0.0’, port=int(os.environ.get(‘PORT’,5000)), debug=False)
